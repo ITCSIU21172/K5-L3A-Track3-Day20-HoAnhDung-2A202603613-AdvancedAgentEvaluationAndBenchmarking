@@ -35,14 +35,48 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     fresh_db = fresh_db or load_fresh_db()
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
-    # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
-    # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
-    # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
-    # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    policy, tool_error, context, simulator, infra = FAILURE_BUCKETS
+    termination = rec["termination_reason"]
+    if rec["status"] == "error" or termination in ("infra_error", "max_turns"):
+        return infra, f"Final status {rec['status']}; termination {termination}."
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return simulator, drift
+    if audit.has_uncertainty(rec, rules):
+        return simulator, "User expressed uncertainty about the requested action."
+
+    unrecovered = {}
+    for call, result in calls:
+        name = call["name"]
+        if name not in WRITE_TOOLS:
+            continue
+        if result.startswith("Error:"):
+            unrecovered[name] = result
+        elif result and not result.startswith("Error"):
+            unrecovered.pop(name, None)
+    if unrecovered:
+        name, result = next(iter(unrecovered.items()))
+        return tool_error, f"{name}: {result}"
+
+    env = RetailEnv()
+    for call in good_writes:
+        name, args = call["name"], call["arguments"]
+        violations = check_action(env.db, name, args)
+        if violations:
+            return policy, f"{name} on {args.get('order_id')} violates {', '.join(violations)}."
+        env.call(name, args)
+
+    if not good_writes and any(m["role"] == "tool" and TRUNC in m["content"] for m in rec["messages"]):
+        return infra, f"Tool output contained {TRUNC} and no write succeeded."
+    golden = task["golden_actions"]
+    if len(good_writes) < len(golden):
+        return context, f"{len(good_writes)} successful writes; golden requires {len(golden)}."
+    expected_orders = {action["arguments"].get("order_id") for action in golden}
+    for call in good_writes:
+        order_id = call["arguments"].get("order_id")
+        if order_id not in expected_orders:
+            return context, f"Write targeted {order_id}, which no golden action touches."
+    return OTHER_BUCKET, "Final state failed the strict checker without a matching failure rule."
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -62,5 +96,15 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     """Frequency x Fix-Leverage matrix. One row per bucket in FAILURE_BUCKETS + [OTHER_BUCKET] with keys
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
-    # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    counts = Counter(row["bucket"] for row in rows)
+    total = len(rows)
+    priorities = []
+    for bucket in [*FAILURE_BUCKETS, OTHER_BUCKET]:
+        count = counts[bucket]
+        share = count / total if total else 0.0
+        priorities.append({"bucket": bucket, "count": count, "share": round(share, 4),
+                           "leverage": leverage[bucket], "priority_score": round(share * leverage[bucket], 4)})
+    priorities.sort(key=lambda row: (-row["priority_score"], -row["count"], row["bucket"]))
+    for rank, row in enumerate(priorities, start=1):
+        row["rank"] = rank
+    return priorities
